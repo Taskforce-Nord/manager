@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         TFN-Scriptmanager
 // @namespace    https://tfn.tw/manager
-// @version      1.3.20
+// @version      1.3.24
 // @description  Bootstrap: Session→Katalog→Enable→Fetch+Eval (RAM). UI wie V27.5 inkl. HTML-Anleitungen und Multi-Kategorie-Tabs. Kein GitHub/PAT.
-// @author       Masklin
+// @author       TFN
 // @match        https://www.leitstellenspiel.de/*
 // @match        https://leitstellenspiel.de/*
 // @match        https://tfn.tw/0
@@ -22,7 +22,15 @@
 (function () {
   'use strict';
 
-  const MANAGER_VERSION = '1.3.20';
+  const MANAGER_VERSION = '1.3.24';
+  /** Sichtbarer LSS-Hinweis bei globalem maintenance (Scripts bleiben aus). */
+  const MAINTENANCE_PAGE_MESSAGE =
+    'TFN-Manager in Wartung. Bitte um etwas Geduld, das System wird zeitnah wieder zur Verfügung stehen';
+  /**
+   * FR-Pro-Familie: mutual exclusive. Host /tfn/fr-pro darf nicht blind lss-fr-pro
+   * forcen, wenn der User nur fr-pro2 (Stufe 2) aktiviert hat.
+   */
+  const FR_PRO_FAMILY_SLUGS = ['fr-pro2', 'lss-fr-pro', 'fr-pro', 'fr-pro3'];
   const API_BASE = 'https://tfn.tw/manager';
   const API_USE_QUERY_FALLBACK = false; // true → …/index.php?r=api/…
   const DB_NAME = 'BM-DB-TN-v2';
@@ -31,17 +39,27 @@
   const CODE_CACHE_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6h, Version-Mismatch invalidiert früher
   const CONTENT_FETCH_GAP_MS = 40;
   const RATE_LIMIT_RETRY_MS = 1600;
+  /** Kurzes Fenster, damit IDB-Transaction starten kann – Reload hängt NICHT daran. */
+  const APPLY_PERSIST_BUDGET_MS = 180;
+  /** Uncancellable page reload (page window) – Overlay darf nie hängen bleiben. */
+  const APPLY_FORCE_RELOAD_MS = 450;
   const GM_SYNC_KEY = 'tfn_sync_enabled';
   const GM_SESSION_KEY = 'tfn_session_token';
   const GM_KILLED_KEY = 'tfn_client_killed';
+  const SS_APPLY_RELOAD_KEY = 'tfn_apply_reload';
   /** localStorage-Keys die Kill/Session betreffen (Seite) – nie bm_* (alter B&M parallel) */
   const LS_KILL_KEYS = ['tfn_killed', 'tfn_session_token', 'tfn_user_id'];
   const HEARTBEAT_MS = 60000;
+  /** Verhindert Doppelklick auf „Änderungen anwenden“ / Schließen. */
+  let applyInFlight = false;
+  let applyForceReloadTimer = null;
 
   // Sofort sichtbar – darf nicht hinter openDb/IDB-Upgrade hängen
   try {
     console.log('[TFN] boot · v' + MANAGER_VERSION + ' ·', String(location.pathname || ''));
   } catch (_) {}
+  // Apply-Reload-Flag nach erfolgreichem Navigation-Reload aufräumen
+  try { sessionStorage.removeItem('tfn_apply_reload'); } catch (_) {}
 
   /** Einmalig GM-Keys von ≤1.3.12 (bm_*) → tfn_* innerhalb DIESES Userscripts. Page-LS bm_* unberührt. */
   function migrateLegacyTfnGmKeys() {
@@ -346,6 +364,46 @@
       });
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  /** Alle Prefs in einer Transaction – vermeidet N×await-Stalls vor Reload. */
+  function idbPutPrefsBatch(list) {
+    return new Promise((resolve, reject) => {
+      if (!db) return resolve();
+      const items = Array.isArray(list) ? list : [];
+      if (!items.length) return resolve();
+      const tx = db.transaction('prefs', 'readwrite');
+      const store = tx.objectStore('prefs');
+      for (let i = 0; i < items.length; i++) {
+        const pref = items[i];
+        if (!pref) continue;
+        store.put({
+          scriptId: pref.scriptId,
+          enabled: !!pref.enabled,
+          config: pref.config && typeof pref.config === 'object' ? pref.config : {},
+        });
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('idb_abort'));
+    });
+  }
+
+  function withTimeout(promise, ms, label) {
+    let timer = null;
+    const work = Promise.resolve(promise);
+    // Wenn Timeout gewinnt: spätere Rejection der Work-Promise nicht als unhandled melden
+    work.catch(() => {});
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error((label || 'timeout') + '_timeout');
+        err.kind = 'timeout';
+        reject(err);
+      }, Math.max(0, ms | 0));
+    });
+    return Promise.race([work, timeoutPromise]).finally(() => {
+      if (timer != null) clearTimeout(timer);
     });
   }
 
@@ -700,8 +758,72 @@
     }
   }
 
-  /** Host-Seiten: diese Slugs ggf. forcen, falls Prefs leer / from-scratch */
-  const HOST_AUTO_ENABLE_SLUGS = ['reale-gebaeudeliste', 'lss-fr-pro', 'verbands-gebaeude-manager'];
+  /**
+   * Host-Seiten: diese Slugs ggf. forcen, falls Prefs leer / from-scratch.
+   * lss-fr-pro bewusst NICHT hier – siehe resolveFrProHostSelection (Prefs respektieren).
+   */
+  const HOST_AUTO_ENABLE_SLUGS = ['reale-gebaeudeliste', 'verbands-gebaeude-manager'];
+
+  function isFrProFamilySlug(slug) {
+    const s = String(slug || '').toLowerCase();
+    if (!s) return false;
+    if (FR_PRO_FAMILY_SLUGS.indexOf(s) !== -1) return true;
+    // defensive: fr-pro*, lss-fr-pro*
+    return /^fr-pro\d*$/i.test(s) || /^lss-fr-pro/i.test(s);
+  }
+
+  function frProDefaultSlugForPath(pathname) {
+    const path = String(pathname || '').replace(/\/+$/, '') || '/';
+    if (/\/tfn\/fr-pro2$/i.test(path)) return 'fr-pro2';
+    if (/\/tfn\/fr-pro$/i.test(path) || /\/fr-manager$/i.test(path)) return 'lss-fr-pro';
+    return null;
+  }
+
+  /**
+   * Unter mehreren FR-Pro-Scripts: genau eines wählen.
+   * Prefs gewinnen; Host-Default nur wenn keines enabled.
+   * @param {object[]} candidates
+   * @param {{assumeAllEnabled?: boolean}} [opts] Draft-Apply: Kandidaten schon „soll enabled“
+   * @returns {number|null} scriptId to run, or null if none
+   */
+  function resolveFrProRunScriptId(candidates, opts) {
+    const list = (candidates || []).filter(Boolean);
+    if (!list.length) return null;
+    const pool = (opts && opts.assumeAllEnabled)
+      ? list
+      : list.filter((s) => isEnabled(Number(s.id)));
+    if (pool.length === 1) return Number(pool[0].id);
+    if (pool.length > 1) {
+      // User hat Stufe 2 explizit an → bevorzugen gegenüber lss-fr-pro / Host-Default
+      const stufe2 = pool.find((s) => String(s.slug || '') === 'fr-pro2');
+      if (stufe2) return Number(stufe2.id);
+      const pathDefault = frProDefaultSlugForPath(location.pathname);
+      if (pathDefault) {
+        const hit = pool.find((s) => String(s.slug || '') === pathDefault);
+        if (hit) return Number(hit.id);
+      }
+      return Number(pool[0].id);
+    }
+    // Keines enabled: Host-Default unter den Kandidaten (Boot setzt Pref)
+    const pathDefault = frProDefaultSlugForPath(location.pathname);
+    if (pathDefault) {
+      const hit = list.find((s) => String(s.slug || '') === pathDefault);
+      if (hit) return Number(hit.id);
+    }
+    return null;
+  }
+
+  /** Beim Aktivieren eines FR-Pro-Kachels andere FR-Familie in Draft aus. */
+  function exclusiveFrProDraft(enabledSid) {
+    const enabledScript = catalog.find((s) => Number(s.id) === Number(enabledSid));
+    if (!enabledScript || !isFrProFamilySlug(enabledScript.slug)) return;
+    for (const s of catalog) {
+      const sid = Number(s.id);
+      if (sid === Number(enabledSid)) continue;
+      if (!isFrProFamilySlug(s.slug)) continue;
+      draftEnabled[sid] = false;
+    }
+  }
 
   /**
    * Im Seitenkontext ausführen (wie @grant none). Sandbox-new Function
@@ -1043,12 +1165,39 @@
       console.log('[TFN] Keine aktivierten Scripts (Prefs). UI-Blau ohne „Änderungen anwenden“ zählt nicht.');
     }
 
+    // FR-Pro-Familie: unter mehreren enabled+matching höchstens eines ausführen
+    const frEnabledMatching = catalog.filter(
+      (s) =>
+        isFrProFamilySlug(s.slug) &&
+        enabledIds.has(Number(s.id)) &&
+        urlMatches(s.match_patterns)
+    );
+    const frRunId = resolveFrProRunScriptId(frEnabledMatching);
+    const skipFrIds = new Set(
+      frEnabledMatching
+        .map((s) => Number(s.id))
+        .filter((id) => frRunId != null && id !== frRunId)
+    );
+    if (frEnabledMatching.length > 1) {
+      const chosen = catalog.find((s) => Number(s.id) === frRunId);
+      console.log(
+        '[TFN] FR-Pro Auswahl:',
+        (chosen && chosen.slug) || frRunId,
+        '· überspringe',
+        frEnabledMatching.filter((s) => Number(s.id) !== frRunId).map((s) => s.slug).join(', ')
+      );
+    }
+
     /** @type {object[]} */
     const toFetch = [];
     for (const script of catalog) {
       const sid = Number(script.id);
       const label = script.slug || ('#' + sid);
       if (!enabledIds.has(sid)) continue;
+      if (skipFrIds.has(sid)) {
+        console.log('[TFN] Skip (FR-Familie, anderes aktiv):', label);
+        continue;
+      }
       if (!urlMatches(script.match_patterns)) {
         console.warn('[TFN] Skip (match):', label, script.match_patterns, 'href=', location.href);
         continue;
@@ -1097,6 +1246,7 @@
       const sid = Number(script.id);
       const label = script.slug || ('#' + sid);
       if (!enabledIds.has(sid)) continue;
+      if (skipFrIds.has(sid)) continue;
       if (!urlMatches(script.match_patterns)) continue;
       const code = codeRam.get(sid);
       if (!code) continue;
@@ -1198,6 +1348,93 @@
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  /**
+   * Sofort sichtbarer Hinweis auf der LSS-Seite (nicht nur Manager-UI).
+   * maintenance/off: Scripts bleiben aus (bootStatus ≠ ok).
+   */
+  function showPageModeNotice(mode, message) {
+    const text = String(message || '').trim() || (
+      mode === 'maintenance' ? MAINTENANCE_PAGE_MESSAGE : 'TFN-Manager: System aus – keine Scripts.'
+    );
+    const mount = () => {
+      try {
+        let el = document.getElementById('tfn-mode-page-notice');
+        if (!el) {
+          el = document.createElement('div');
+          el.id = 'tfn-mode-page-notice';
+          el.setAttribute('role', 'status');
+          el.setAttribute('aria-live', 'polite');
+          (document.body || document.documentElement).appendChild(el);
+        }
+        const isMaint = mode === 'maintenance';
+        el.className = 'tfn-mode-page-notice' + (isMaint ? ' tfn-mode-maintenance' : ' tfn-mode-off');
+        // Exact server/client message as the visible notice (UTF-8 on page; escaped for HTML safety)
+        el.innerHTML =
+          '<div class="tfn-mode-page-notice-inner">' +
+            '<p>' + escapeHtml(text) + '</p>' +
+            '<button type="button" class="tfn-mode-page-notice-close" title="Schließen">×</button>' +
+          '</div>';
+        const btn = el.querySelector('.tfn-mode-page-notice-close');
+        if (btn) {
+          btn.addEventListener('click', function () {
+            try { el.remove(); } catch (_) {}
+          });
+        }
+      } catch (e) {
+        console.warn('[TFN] Page-Notice fehlgeschlagen', e);
+      }
+    };
+
+    if (!showPageModeNotice._css) {
+      showPageModeNotice._css = true;
+      try {
+        GM_addStyle(`
+          #tfn-mode-page-notice.tfn-mode-page-notice {
+            position: fixed; z-index: 2147483646;
+            left: 50%; top: 16px; transform: translateX(-50%);
+            width: min(560px, calc(100vw - 24px));
+            pointer-events: none;
+          }
+          #tfn-mode-page-notice .tfn-mode-page-notice-inner {
+            pointer-events: auto;
+            position: relative;
+            background: #3d3014; color: #ffe6b3;
+            border: 1px solid #f0ad4e; border-radius: 8px;
+            padding: 14px 36px 14px 16px;
+            box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+            font: 14px/1.45 system-ui, Segoe UI, sans-serif;
+          }
+          #tfn-mode-page-notice.tfn-mode-off .tfn-mode-page-notice-inner {
+            background: #2c313a; color: #eee; border-color: #888;
+          }
+          #tfn-mode-page-notice .tfn-mode-page-notice-inner p {
+            margin: 0; white-space: pre-wrap; font-size: 15px; font-weight: 600;
+          }
+          #tfn-mode-page-notice .tfn-mode-page-notice-close {
+            position: absolute; top: 6px; right: 8px;
+            background: transparent; border: 0; color: inherit;
+            font-size: 22px; line-height: 1; cursor: pointer; opacity: 0.8;
+          }
+          #tfn-mode-page-notice .tfn-mode-page-notice-close:hover { opacity: 1; }
+        `);
+      } catch (_) {}
+    }
+
+    if (document.body) {
+      mount();
+    } else {
+      document.addEventListener('DOMContentLoaded', mount, { once: true });
+      // document-start: kurz pollen falls body später kommt
+      let n = 0;
+      const iv = setInterval(function () {
+        if (document.body || ++n > 80) {
+          clearInterval(iv);
+          if (document.body) mount();
+        }
+      }, 50);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1336,6 +1573,18 @@
       #tfn-script-manager-container #tfn-save-scripts-button:hover { background-color: var(--bm-primary-blue-hover); }
       #tfn-script-manager-container #tfn-save-scripts-button[disabled] { opacity: 0.45; cursor: default; }
 
+      #tfn-script-manager-container.tfn-apply-busy {
+        pointer-events: none;
+      }
+      #tfn-script-manager-container .tfn-apply-overlay {
+        position: absolute; inset: 0; z-index: 50;
+        display: none; align-items: center; justify-content: center;
+        background: rgba(8, 12, 18, 0.72); color: #e8eef7;
+        font-size: 1.15em; font-weight: 600; letter-spacing: 0.02em;
+        text-align: center; padding: 24px;
+      }
+      #tfn-script-manager-container.tfn-apply-busy .tfn-apply-overlay { display: flex; }
+
       #tfn-script-manager-container .bm-close-btn {
         position: absolute; top: 15px; right: 20px; font-size: 24px; cursor: pointer; color: var(--bm-text-muted);
       }
@@ -1424,10 +1673,16 @@
     `;
     document.body.appendChild(div);
 
-    div.querySelector('.bm-close-btn').onclick = async () => {
+    const applyOverlay = document.createElement('div');
+    applyOverlay.className = 'tfn-apply-overlay';
+    applyOverlay.setAttribute('role', 'status');
+    applyOverlay.textContent = 'Speichern… Seite wird neu geladen';
+    div.appendChild(applyOverlay);
+
+    div.querySelector('.bm-close-btn').onclick = () => {
       // Wie alter Manager: offene Entwürfe beim Schließen übernehmen
       if (hasDraftChanges()) {
-        await applyChanges();
+        applyChanges();
         return;
       }
       div.classList.remove('visible');
@@ -1450,7 +1705,10 @@
         });
       }
     });
-    document.getElementById('tfn-save-scripts-button').addEventListener('click', () => applyChanges());
+    document.getElementById('tfn-save-scripts-button').addEventListener('click', (e) => {
+      e.preventDefault();
+      applyChanges();
+    });
 
     managerUiCreated = true;
   }
@@ -1670,7 +1928,9 @@
           tile.appendChild(man);
         }
         tile.onclick = () => {
-          draftEnabled[sid] = !draftEnabled[sid];
+          const next = !draftEnabled[sid];
+          draftEnabled[sid] = next;
+          if (next) exclusiveFrProDraft(sid);
           renderGrid();
           updateSaveVisibility();
         };
@@ -1687,10 +1947,115 @@
   function updateSaveVisibility() {
     const saveBtn = document.getElementById('tfn-save-scripts-button');
     if (!saveBtn) return;
+    if (applyInFlight) {
+      saveBtn.style.display = 'block';
+      saveBtn.disabled = true;
+      return;
+    }
     saveBtn.style.display = hasDraftChanges() ? 'block' : 'none';
+    saveBtn.disabled = false;
   }
 
-  async function applyChanges() {
+  function showApplyBusy(msg) {
+    const container = document.getElementById('tfn-script-manager-container');
+    const overlay = container && container.querySelector('.tfn-apply-overlay');
+    const saveBtn = document.getElementById('tfn-save-scripts-button');
+    const text = msg || 'Speichern… Seite wird neu geladen';
+    if (container) {
+      container.classList.add('visible');
+      container.classList.add('tfn-apply-busy');
+    }
+    if (overlay) overlay.textContent = text;
+    if (saveBtn) {
+      saveBtn.style.display = 'block';
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Speichern & Reload…';
+    }
+  }
+
+  /** Echte Seiten-Window (Tampermonkey-Sandbox ≠ page location). */
+  function getPageWindow() {
+    try {
+      if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.location) {
+        return unsafeWindow;
+      }
+    } catch (_) {}
+    try {
+      if (window.top && window.top.location) return window.top;
+    } catch (_) {}
+    try {
+      if (window.parent && window.parent.location) return window.parent;
+    } catch (_) {}
+    return window;
+  }
+
+  function navigatePageHard(win, reason) {
+    const w = win || getPageWindow();
+    let href = '';
+    try { href = String((w.location && w.location.href) || location.href || ''); } catch (_) {
+      try { href = String(location.href || ''); } catch (__) { href = ''; }
+    }
+    try {
+      console.log('[TFN] hard reload ·', reason || 'apply', '· v' + MANAGER_VERSION, '· via', w === window ? 'sandbox' : 'page');
+    } catch (_) {}
+
+    // 1) Sync href-Assign (zuverlässiger als reload() in manchen TM-Sandboxes)
+    if (href) {
+      try { w.location.href = href; } catch (_) {}
+      try { w.location.replace(href); } catch (_) {}
+    }
+    try { w.location.reload(); } catch (_) {}
+
+    // 2) Sandbox-Window zusätzlich (falls page-win Block)
+    if (w !== window) {
+      if (href) {
+        try { location.href = href; } catch (_) {}
+        try { location.replace(href); } catch (_) {}
+      }
+      try { location.reload(); } catch (_) {}
+    }
+
+    // 3) top nochmals
+    try {
+      if (window.top && window.top !== w) {
+        if (href) window.top.location.href = href;
+        else window.top.location.reload();
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Harter Reload auf der PAGE-Window (unsafeWindow/top).
+   * 1.3.23: location.reload() nur in der GM-Sandbox → oft No-Op → Overlay hing.
+   */
+  function hardReloadNow(reason) {
+    navigatePageHard(getPageWindow(), reason);
+    // Kurzer Nachschlag, falls erste Navigation durch busy Main-Thread geschluckt wurde
+    try {
+      setTimeout(() => navigatePageHard(getPageWindow(), (reason || 'apply') + '+retry'), 60);
+    } catch (_) {}
+  }
+
+  /** Uncancellable Force-Reload – wird bei Apply nie gecleart. */
+  function armForcePageReload() {
+    if (applyForceReloadTimer != null) return;
+    applyForceReloadTimer = setTimeout(() => {
+      try { console.warn('[TFN] force reload timer · v' + MANAGER_VERSION); } catch (_) {}
+      hardReloadNow('apply-force-timer');
+    }, APPLY_FORCE_RELOAD_MS);
+  }
+
+  function applyDraftToPrefsMemory() {
+    const enabledFrDraft = catalog.filter(
+      (s) => isFrProFamilySlug(s.slug) && draftEnabled[Number(s.id)]
+    );
+    if (enabledFrDraft.length > 1) {
+      const keep = resolveFrProRunScriptId(enabledFrDraft, { assumeAllEnabled: true })
+        || Number(enabledFrDraft[0].id);
+      exclusiveFrProDraft(keep);
+      draftEnabled[keep] = true;
+    }
+
     for (const s of catalog) {
       const sid = Number(s.id);
       let pref = prefs.find((p) => Number(p.scriptId) === sid);
@@ -1700,13 +2065,60 @@
       }
       pref.scriptId = sid;
       pref.enabled = !!draftEnabled[sid];
-      await idbPutPref(pref);
     }
-    await pushServerPrefs();
-    // Reload wie V27.5 – Boot holt Content und führt im Seitenkontext aus
-    const container = document.getElementById('tfn-script-manager-container');
-    if (container) container.classList.remove('visible');
-    location.reload();
+  }
+
+  function persistPrefsBestEffort() {
+    // Fire-and-forget: Reload wartet nicht darauf
+    try {
+      const batch = idbPutPrefsBatch(prefs);
+      batch.catch((e) => {
+        try { console.warn('[TFN] IDB batch fail', e && e.message ? e.message : e); } catch (_) {}
+      });
+    } catch (e) {
+      try { console.warn('[TFN] IDB kick fail', e); } catch (_) {}
+    }
+    if (syncEnabled) {
+      try {
+        Promise.resolve(pushServerPrefs()).catch(() => {});
+      } catch (_) {}
+    }
+  }
+
+  function applyChanges() {
+    if (applyInFlight) return;
+    applyInFlight = true;
+    showApplyBusy('Speichern… Seite wird neu geladen');
+
+    // Intent + Force-Reload ZUERST – Overlay darf nie ohne Navigation hängen
+    try { sessionStorage.setItem(SS_APPLY_RELOAD_KEY, String(Date.now())); } catch (_) {}
+    try {
+      const pw = getPageWindow();
+      if (pw && pw.sessionStorage) pw.sessionStorage.setItem(SS_APPLY_RELOAD_KEY, String(Date.now()));
+    } catch (_) {}
+    armForcePageReload(); // uncancellable – nie clearTimeout
+
+    try {
+      applyDraftToPrefsMemory();
+      persistPrefsBestEffort();
+    } catch (e) {
+      try { console.warn('[TFN] applyChanges persist kick', e); } catch (_) {}
+    }
+
+    // Sofort nach Microtask + kurzem Persist-Budget navigieren (page window)
+    const go = (tag) => {
+      try { hardReloadNow(tag); } catch (e) {
+        try { navigatePageHard(window, tag + '-fallback'); } catch (_) {}
+      }
+    };
+    try {
+      Promise.resolve().then(() => go('apply-microtask'));
+    } catch (_) {
+      go('apply-sync');
+    }
+    try {
+      setTimeout(() => go('apply-budget'), APPLY_PERSIST_BUDGET_MS);
+    } catch (_) {}
   }
 
   async function reloadCatalogIntoUI() {
@@ -1853,14 +2265,37 @@
     await pullServerPrefs({ force: true });
     ensurePrefsForCatalog();
 
-    // Host-Scripts: wenn URL matcht und Pref noch aus/fehlend → aktivieren
-    // (sonst bleibt /tfn/… leer, obwohl Katalog den Eintrag hat).
+    // Host-Scripts: URL-Match + Prefs. FR-Pro-Familie: nie blind lss-fr-pro forcen
+    // wenn User z. B. nur fr-pro2 enabled hat (BM-49).
+    const anyFrEnabled = catalog.some(
+      (s) => isFrProFamilySlug(s.slug) && isEnabled(Number(s.id))
+    );
+    const frPathDefault = frProDefaultSlugForPath(location.pathname);
+    const matchingFr = catalog.filter(
+      (s) => isFrProFamilySlug(s.slug) && urlMatches(s.match_patterns)
+    );
+    const enabledMatchingFr = matchingFr.filter((s) => isEnabled(Number(s.id)));
+
     for (const s of catalog) {
       const sid = Number(s.id);
       const slug = String(s.slug || '');
       const matchesHere = urlMatches(s.match_patterns);
       if (!matchesHere) continue;
-      const forceSlug = HOST_AUTO_ENABLE_SLUGS.indexOf(slug) !== -1;
+
+      let forceSlug = HOST_AUTO_ENABLE_SLUGS.indexOf(slug) !== -1;
+      if (isFrProFamilySlug(slug)) {
+        forceSlug = false;
+        // Nur wenn gar kein FR-Pro enabled: Host-Default dieses Pfads einmalig an
+        if (
+          !anyFrEnabled &&
+          frPathDefault &&
+          slug === frPathDefault &&
+          matchingFr.some((x) => Number(x.id) === sid)
+        ) {
+          forceSlug = true;
+        }
+      }
+
       let pref = prefs.find((p) => Number(p.scriptId) === sid);
       if (!pref) {
         pref = { scriptId: sid, enabled: forceSlug, config: {} };
@@ -1870,6 +2305,52 @@
       }
       draftEnabled[sid] = !!pref.enabled;
       try { await idbPutPref(pref); } catch (_) {}
+    }
+
+    // Mehrere FR auf diesem Host enabled → nur das gewählte behalten (andere lokal aus,
+    // ohne Server-Push: User-Intent auf Hauptseite bleibt über Sync/IDB-Hauptprefs).
+    if (enabledMatchingFr.length > 1 || (anyFrEnabled && matchingFr.length)) {
+      const chosenId = resolveFrProRunScriptId(
+        matchingFr.length ? matchingFr : catalog.filter((s) => isFrProFamilySlug(s.slug))
+      );
+      if (chosenId != null) {
+        for (const s of matchingFr) {
+          const sid = Number(s.id);
+          const pref = prefs.find((p) => Number(p.scriptId) === sid);
+          if (!pref) continue;
+          const want = sid === chosenId;
+          if (pref.enabled !== want && (want || enabledMatchingFr.length > 1)) {
+            // Nur abschalten wenn mehrere Matching enabled kollidieren; nicht das
+            // nicht-matching fr-pro2 auf Hauptseite hier ausschalten.
+            if (!want && enabledMatchingFr.some((x) => Number(x.id) === sid)) {
+              pref.enabled = false;
+              draftEnabled[sid] = false;
+              try { await idbPutPref(pref); } catch (_) {}
+              console.warn('[TFN] Host: FR-Kollision – deaktiviere', s.slug, 'zugunsten von scriptId', chosenId);
+            }
+          }
+        }
+      }
+    }
+
+    const frUrlMismatch = anyFrEnabled && matchingFr.length > 0 &&
+      !matchingFr.some((s) => isEnabled(Number(s.id)));
+    if (frUrlMismatch) {
+      const enabledFr = catalog.filter((s) => isFrProFamilySlug(s.slug) && isEnabled(Number(s.id)));
+      const msg =
+        'FR Pro: aktiviertes Script passt nicht zu ' + location.pathname +
+        '. Stufe 2 → /tfn/fr-pro2 (Slug fr-pro2); Stufe 3 → /tfn/fr-pro.';
+      console.warn(
+        '[TFN] Host FR mismatch:',
+        location.pathname,
+        '· enabled=',
+        enabledFr.map((s) => s.slug).join(', '),
+        '· kein Auto-Force von lss-fr-pro'
+      );
+      bootStatus = 'ok';
+      bootMessage = msg;
+      setHostVeilMessage(msg);
+      return;
     }
 
     bootStatus = 'ok';
@@ -1951,7 +2432,13 @@
     }
     if (action === 'maintenance' || action === 'off') {
       bootStatus = action;
-      bootMessage = session.message || 'Keine Scripts aktiv.';
+      const maintMsg = (session && session.message)
+        ? String(session.message)
+        : (action === 'maintenance' ? MAINTENANCE_PAGE_MESSAGE : 'System aus – keine Scripts.');
+      bootMessage = maintMsg;
+      // Kein Katalog/Content/fetchAndRunEnabled – nur sichtbarer Hinweis auf der LSS-Seite
+      showPageModeNotice(action, maintMsg);
+      console.warn('[TFN] Modus', action, '– keine Scripts.', maintMsg);
       return;
     }
 
