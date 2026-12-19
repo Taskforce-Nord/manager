@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         TFN-Scriptmanager
 // @namespace    https://tfn.tw/manager
-// @version      1.3.24
+// @version      1.3.25
 // @description  Bootstrap: Session→Katalog→Enable→Fetch+Eval (RAM). UI wie V27.5 inkl. HTML-Anleitungen und Multi-Kategorie-Tabs. Kein GitHub/PAT.
-// @author       TFN
+// @author       TFN / Jörg Leidig
 // @match        https://www.leitstellenspiel.de/*
 // @match        https://leitstellenspiel.de/*
 // @match        https://tfn.tw/0
@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  const MANAGER_VERSION = '1.3.24';
+  const MANAGER_VERSION = '1.3.25';
   /** Sichtbarer LSS-Hinweis bei globalem maintenance (Scripts bleiben aus). */
   const MAINTENANCE_PAGE_MESSAGE =
     'TFN-Manager in Wartung. Bitte um etwas Geduld, das System wird zeitnah wieder zur Verfügung stehen';
@@ -39,10 +39,12 @@
   const CODE_CACHE_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6h, Version-Mismatch invalidiert früher
   const CONTENT_FETCH_GAP_MS = 40;
   const RATE_LIMIT_RETRY_MS = 1600;
-  /** Kurzes Fenster, damit IDB-Transaction starten kann – Reload hängt NICHT daran. */
-  const APPLY_PERSIST_BUDGET_MS = 180;
-  /** Uncancellable page reload (page window) – Overlay darf nie hängen bleiben. */
-  const APPLY_FORCE_RELOAD_MS = 450;
+  /** Apply wartet auf die IDB, bevor die Seite neu lädt. */
+  const APPLY_IDB_WAIT_MS = 5000;
+  /** Einweg- bzw. Sync-Push vor dem Apply-Reload, damit Admin den Stand sieht. */
+  const APPLY_PUSH_WAIT_MS = 20000;
+  /** Not-Reload, falls Speichern hängt – Overlay darf nicht dauerhaft stehen. */
+  const APPLY_FORCE_RELOAD_MS = 30000;
   const GM_SYNC_KEY = 'tfn_sync_enabled';
   const GM_SESSION_KEY = 'tfn_session_token';
   const GM_KILLED_KEY = 'tfn_client_killed';
@@ -411,8 +413,22 @@
     return new Promise((resolve) => {
       const finish = () => {
         try {
+          // Sync-Wahl des Users behalten. Kill darf den Schalter nicht löschen,
+          // sonst gilt wieder der Default „an“ und der Server dürfte lokal überschreiben.
+          let keepSync = null;
+          let hadSync = false;
+          try {
+            const stored = GM_getValue(GM_SYNC_KEY, null);
+            if (stored !== null && stored !== undefined && stored !== '') {
+              hadSync = true;
+              keepSync = stored;
+            }
+          } catch (_) {}
           const keys = GM_listValues();
           keys.forEach((k) => GM_deleteValue(k));
+          if (hadSync) {
+            try { GM_setValue(GM_SYNC_KEY, keepSync); } catch (_) {}
+          }
         } catch (_) {}
         resolve();
       };
@@ -598,7 +614,8 @@
   /**
    * Bei JEDEM erfolgreichen session/start (action=ok, level≥0):
    * Kill-Flags löschen (kein GM-Zugang nötig). Bei vorherigem Kill:
-   * Sync wieder an, IDB neu, Menü neu. Server-Prefs kommen danach per pull.
+   * IDB neu, Menü neu. Sync-Schalter bleibt, wie der User ihn zuletzt gesetzt hat.
+   * Server-Prefs nur ziehen, wenn Sync an ist.
    * @returns {Promise<boolean>} true wenn Kill-Flags / Wipe vorlagen
    */
   async function recoverFromKillIfNeeded() {
@@ -607,13 +624,8 @@
     bootStatus = 'starting';
     bootMessage = '';
 
-    if (wasKilled) {
-      // Nach Wipe ist GM_SYNC_KEY weg – Sync wieder an, damit Server-Enables zurückkommen
-      syncEnabled = true;
-      try { GM_setValue(GM_SYNC_KEY, true); } catch (_) {}
-    } else {
-      syncEnabled = GM_getValue(GM_SYNC_KEY, true);
-    }
+    // Kill setzt Sync nicht mehr heimlich auf an. Fehlender Key bleibt Default an.
+    syncEnabled = GM_getValue(GM_SYNC_KEY, true);
 
     try {
       if (db) {
@@ -635,7 +647,10 @@
     managerUiCreated = false;
     initUIHooks();
     if (wasKilled) {
-      console.log('[TFN] Kill-State cleared (GM/localStorage) · from-scratch · warte auf Server-Prefs');
+      console.log(
+        '[TFN] Kill-State cleared (GM/localStorage) · from-scratch · Sync',
+        syncEnabled ? 'an, Server-Prefs folgen' : 'aus, kein Server-Pull'
+      );
     }
     return wasKilled;
   }
@@ -1269,12 +1284,13 @@
 
   /**
    * Server-Prefs holen und in RAM+IDB schreiben.
-   * @param {{force?: boolean}} [opts] force=true auch wenn Sync-Toggle aus (Kill-Recovery)
+   * Sync aus: kein GET und kein Überschreiben von enabled, auch nicht mit force.
+   * @param {{force?: boolean}} [opts] force bleibt für Aufrufer erhalten, hebt Sync aus nicht auf
    * @returns {Promise<{pulled:number, enabledFromServer:number, error?: string}>}
    */
   async function pullServerPrefs(opts) {
-    const force = !!(opts && opts.force);
-    if (!syncEnabled && !force) {
+    void opts;
+    if (!syncEnabled) {
       return { pulled: 0, enabledFromServer: 0 };
     }
     try {
@@ -1311,18 +1327,43 @@
     }
   }
 
+  function prefsPayload(list) {
+    return (Array.isArray(list) ? list : []).map((p) => ({
+      script_id: p.scriptId,
+      enabled: !!p.enabled,
+      config: p.config || {},
+    }));
+  }
+
+  /**
+   * Lokale Prefs zum Server schreiben. Antwort wird nicht nach RAM/IDB übernommen.
+   * sync_enabled:true, sonst würde der Server den PUT überspringen und Admin sähe den Stand nicht.
+   */
+  async function putLocalPrefsToServer(list) {
+    const payload = prefsPayload(list);
+    if (!payload.length) return;
+    await api('PUT', '/api/prefs/sync', {
+      sync_enabled: true,
+      prefs: payload,
+    });
+  }
+
   async function pushServerPrefs() {
     if (!syncEnabled) return;
     try {
-      await api('PUT', '/api/prefs/sync', {
-        sync_enabled: true,
-        prefs: prefs.map((p) => ({
-          script_id: p.scriptId,
-          enabled: p.enabled,
-          config: p.config || {},
-        })),
-      });
+      await putLocalPrefsToServer(prefs);
     } catch (_) {}
+  }
+
+  /** Sync aus: nur melden, lokal nichts vom Server übernehmen. */
+  async function reportLocalPrefsOneWay(list) {
+    if (syncEnabled) return;
+    try {
+      await putLocalPrefsToServer(list || prefs);
+      console.log('[TFN] prefs/sync Einweg-PUT:', (list || prefs).length, 'lokale Prefs');
+    } catch (e) {
+      console.warn('[TFN] prefs/sync Einweg-PUT fehlgeschlagen', e);
+    }
   }
 
   function ensurePrefsForCatalog() {
@@ -2068,20 +2109,20 @@
     }
   }
 
-  function persistPrefsBestEffort() {
-    // Fire-and-forget: Reload wartet nicht darauf
+  async function persistPrefsBeforeReload() {
     try {
-      const batch = idbPutPrefsBatch(prefs);
-      batch.catch((e) => {
-        try { console.warn('[TFN] IDB batch fail', e && e.message ? e.message : e); } catch (_) {}
-      });
+      await withTimeout(idbPutPrefsBatch(prefs), APPLY_IDB_WAIT_MS, 'apply-idb');
     } catch (e) {
-      try { console.warn('[TFN] IDB kick fail', e); } catch (_) {}
+      try { console.warn('[TFN] IDB vor Apply-Reload nicht bestätigt', e && e.message ? e.message : e); } catch (_) {}
     }
-    if (syncEnabled) {
-      try {
-        Promise.resolve(pushServerPrefs()).catch(() => {});
-      } catch (_) {}
+    try {
+      if (syncEnabled) {
+        await withTimeout(pushServerPrefs(), APPLY_PUSH_WAIT_MS, 'apply-push');
+      } else {
+        await withTimeout(reportLocalPrefsOneWay(prefs), APPLY_PUSH_WAIT_MS, 'apply-oneway');
+      }
+    } catch (e) {
+      try { console.warn('[TFN] Prefs-Meldung vor Apply-Reload', e && e.message ? e.message : e); } catch (_) {}
     }
   }
 
@@ -2090,35 +2131,26 @@
     applyInFlight = true;
     showApplyBusy('Speichern… Seite wird neu geladen');
 
-    // Intent + Force-Reload ZUERST – Overlay darf nie ohne Navigation hängen
     try { sessionStorage.setItem(SS_APPLY_RELOAD_KEY, String(Date.now())); } catch (_) {}
     try {
       const pw = getPageWindow();
       if (pw && pw.sessionStorage) pw.sessionStorage.setItem(SS_APPLY_RELOAD_KEY, String(Date.now()));
     } catch (_) {}
-    armForcePageReload(); // uncancellable – nie clearTimeout
+    armForcePageReload();
 
-    try {
-      applyDraftToPrefsMemory();
-      persistPrefsBestEffort();
-    } catch (e) {
-      try { console.warn('[TFN] applyChanges persist kick', e); } catch (_) {}
-    }
-
-    // Sofort nach Microtask + kurzem Persist-Budget navigieren (page window)
     const go = (tag) => {
       try { hardReloadNow(tag); } catch (e) {
         try { navigatePageHard(window, tag + '-fallback'); } catch (_) {}
       }
     };
+
     try {
-      Promise.resolve().then(() => go('apply-microtask'));
-    } catch (_) {
-      go('apply-sync');
+      applyDraftToPrefsMemory();
+    } catch (e) {
+      try { console.warn('[TFN] applyChanges draft', e); } catch (_) {}
     }
-    try {
-      setTimeout(() => go('apply-budget'), APPLY_PERSIST_BUDGET_MS);
-    } catch (_) {}
+
+    persistPrefsBeforeReload().then(() => go('apply-persisted')).catch(() => go('apply-persist-fail'));
   }
 
   async function reloadCatalogIntoUI() {
@@ -2198,6 +2230,7 @@
 
   async function bootListHost() {
     migrateLegacyTfnGmKeys();
+    try { syncEnabled = GM_getValue(GM_SYNC_KEY, true); } catch (_) {}
     installPageGmBridge();
     killed = false;
 
@@ -2215,6 +2248,7 @@
       return;
     }
 
+    const hostReportIds = new Set();
     try {
       await openDb();
       prefs = (await idbAllPrefs()).map((p) => ({
@@ -2222,6 +2256,7 @@
         enabled: !!p.enabled,
         config: p.config || {},
       }));
+      prefs.forEach((p) => hostReportIds.add(Number(p.scriptId)));
     } catch (e) {
       console.warn('[TFN] IndexedDB Host übersprungen', e && e.message ? e.message : e);
       db = null;
@@ -2262,8 +2297,11 @@
     }
 
     ensurePrefsForCatalog();
-    await pullServerPrefs({ force: true });
-    ensurePrefsForCatalog();
+    // Sync aus: lokale IDB bleibt. Kein Server-Pull, auch nicht mit force.
+    if (syncEnabled) {
+      await pullServerPrefs({ force: true });
+      ensurePrefsForCatalog();
+    }
 
     // Host-Scripts: URL-Match + Prefs. FR-Pro-Familie: nie blind lss-fr-pro forcen
     // wenn User z. B. nur fr-pro2 enabled hat (BM-49).
@@ -2305,6 +2343,7 @@
       }
       draftEnabled[sid] = !!pref.enabled;
       try { await idbPutPref(pref); } catch (_) {}
+      if (hostReportIds.has(sid) || pref.enabled) hostReportIds.add(sid);
     }
 
     // Mehrere FR auf diesem Host enabled → nur das gewählte behalten (andere lokal aus,
@@ -2326,6 +2365,7 @@
               pref.enabled = false;
               draftEnabled[sid] = false;
               try { await idbPutPref(pref); } catch (_) {}
+              hostReportIds.add(sid);
               console.warn('[TFN] Host: FR-Kollision – deaktiviere', s.slug, 'zugunsten von scriptId', chosenId);
             }
           }
@@ -2350,6 +2390,9 @@
       bootStatus = 'ok';
       bootMessage = msg;
       setHostVeilMessage(msg);
+      if (!syncEnabled) {
+        await reportLocalPrefsOneWay(prefs.filter((p) => hostReportIds.has(Number(p.scriptId))));
+      }
       return;
     }
 
@@ -2357,6 +2400,12 @@
     bootMessage = '';
     setHostVeilMessage('TFN startet Script…');
     await fetchAndRunEnabled();
+    if (!syncEnabled) {
+      prefs.forEach((p) => {
+        if (p && p.enabled) hostReportIds.add(Number(p.scriptId));
+      });
+      await reportLocalPrefsOneWay(prefs.filter((p) => hostReportIds.has(Number(p.scriptId))));
+    }
     clearHostVeil();
     console.log('[TFN] Host-Seite bereit ·', location.pathname, '· v' + MANAGER_VERSION,
       '· aktiv', prefs.filter((p) => p.enabled).length);
@@ -2465,13 +2514,15 @@
     }
 
     ensurePrefsForCatalog();
-    // Nach Kill: Sync immer vom Server ziehen (auch wenn Toggle vorher aus war)
+    // Sync aus: kein Pull. force hebt das in pullServerPrefs nicht mehr auf.
     const pull = await pullServerPrefs({ force: wasKilled || syncEnabled });
     ensurePrefsForCatalog();
 
     const enabledCount = prefs.filter((p) => p.enabled).length;
     if (wasKilled) {
-      if (pull.error) {
+      if (!syncEnabled) {
+        recoveryNote = 'Nach Sperre: lokale Prefs waren geleert. Sync bleibt aus, Server-Enables werden nicht übernommen. Kacheln einschalten, dann „Änderungen anwenden“.';
+      } else if (pull.error) {
         recoveryNote = 'Nach Sperre: Server-Prefs nicht ladbar (' + pull.error + '). localStorage leer ist OK. Kacheln aktivieren, dann Anwenden oder Manager schließen.';
       } else if (enabledCount > 0) {
         recoveryNote = 'Nach Sperre: ' + enabledCount + ' Script(s) vom Server-Sync wiederhergestellt – starten automatisch. (leeres localStorage ist OK)';
