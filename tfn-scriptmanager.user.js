@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TFN-Scriptmanager
 // @namespace    https://tfn.tw/manager
-// @version      1.3.25
+// @version      1.3.27
 // @description  Bootstrap: Session→Katalog→Enable→Fetch+Eval (RAM). UI wie V27.5 inkl. HTML-Anleitungen und Multi-Kategorie-Tabs. Kein GitHub/PAT.
 // @author       TFN / Jörg Leidig
 // @match        https://www.leitstellenspiel.de/*
@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  const MANAGER_VERSION = '1.3.25';
+  const MANAGER_VERSION = '1.3.27';
   /** Sichtbarer LSS-Hinweis bei globalem maintenance (Scripts bleiben aus). */
   const MAINTENANCE_PAGE_MESSAGE =
     'TFN-Manager in Wartung. Bitte um etwas Geduld, das System wird zeitnah wieder zur Verfügung stehen';
@@ -45,7 +45,10 @@
   const APPLY_PUSH_WAIT_MS = 20000;
   /** Not-Reload, falls Speichern hängt – Overlay darf nicht dauerhaft stehen. */
   const APPLY_FORCE_RELOAD_MS = 30000;
+  /** Configs darüber nicht im Enable-PUT mitschicken (Baupläne u. ä.). */
+  const PREFS_CONFIG_PUT_MAX_CHARS = 16384;
   const GM_SYNC_KEY = 'tfn_sync_enabled';
+  const GM_PREFS_PUSH_PENDING_KEY = 'tfn_prefs_push_pending';
   const GM_SESSION_KEY = 'tfn_session_token';
   const GM_KILLED_KEY = 'tfn_client_killed';
   const SS_APPLY_RELOAD_KEY = 'tfn_apply_reload';
@@ -582,6 +585,7 @@
     prefs = [];
     draftEnabled = {};
     sessionToken = null;
+    try { GM_deleteValue(GM_PREFS_PUSH_PENDING_KEY); } catch (_) {}
     bootStatus = 'kill';
     bootMessage = reason || 'gesperrt';
     recoveredFromKill = false;
@@ -1002,6 +1006,7 @@
       );
     }
     if (wasEnabled && syncEnabled) {
+      markPrefsPushPending(true);
       try { await pushServerPrefs(); } catch (_) {}
     }
   }
@@ -1025,6 +1030,7 @@
       }
     }
     if (pruned && syncEnabled) {
+      markPrefsPushPending(true);
       try { await pushServerPrefs(); } catch (_) {}
     }
     return pruned;
@@ -1327,12 +1333,36 @@
     }
   }
 
+  function markPrefsPushPending(on) {
+    try {
+      if (on) GM_setValue(GM_PREFS_PUSH_PENDING_KEY, true);
+      else GM_deleteValue(GM_PREFS_PUSH_PENDING_KEY);
+    } catch (_) {}
+  }
+
+  function prefsPushPending() {
+    try { return GM_getValue(GM_PREFS_PUSH_PENDING_KEY, false) === true; } catch (_) { return false; }
+  }
+
+  function configChars(config) {
+    try { return JSON.stringify(config || {}).length; } catch (_) { return PREFS_CONFIG_PUT_MAX_CHARS + 1; }
+  }
+
+  /**
+   * Enable-Stand schlank senden. Große Configs (Baupläne) bleiben weg:
+   * der Server darf sie ohne config-Schlüssel nicht mit {} überschreiben.
+   * Kleine Configs gehen weiter mit, damit normale Script-Settings syncen.
+   */
   function prefsPayload(list) {
-    return (Array.isArray(list) ? list : []).map((p) => ({
-      script_id: p.scriptId,
-      enabled: !!p.enabled,
-      config: p.config || {},
-    }));
+    return (Array.isArray(list) ? list : []).map((p) => {
+      const row = {
+        script_id: p.scriptId,
+        enabled: !!p.enabled,
+      };
+      const cfg = p.config && typeof p.config === 'object' ? p.config : {};
+      if (configChars(cfg) <= PREFS_CONFIG_PUT_MAX_CHARS) row.config = cfg;
+      return row;
+    });
   }
 
   /**
@@ -1341,28 +1371,54 @@
    */
   async function putLocalPrefsToServer(list) {
     const payload = prefsPayload(list);
-    if (!payload.length) return;
-    await api('PUT', '/api/prefs/sync', {
+    if (!payload.length) return { ok: true, saved: 0 };
+    const res = await api('PUT', '/api/prefs/sync', {
       sync_enabled: true,
       prefs: payload,
     });
+    if (!res || res.skipped || res.ok === false) {
+      const err = new Error((res && res.message) || 'prefs/sync PUT nicht gespeichert');
+      err.payload = res;
+      throw err;
+    }
+    return res;
   }
 
   async function pushServerPrefs() {
     if (!syncEnabled) return;
     try {
       await putLocalPrefsToServer(prefs);
-    } catch (_) {}
+      markPrefsPushPending(false);
+    } catch (e) {
+      console.warn('[TFN] prefs/sync PUT fehlgeschlagen', e);
+      throw e;
+    }
+  }
+
+  /** Sync an: lokalen Enable-Stand hochladen, bevor ein Pull ihn zurücksetzen darf. */
+  async function pushLocalEnablesBeforePull() {
+    if (!syncEnabled || !prefsPushPending()) return true;
+    try {
+      await putLocalPrefsToServer(prefs);
+      markPrefsPushPending(false);
+      console.log('[TFN] prefs/sync PUT vor Pull: lokaler Enable-Stand bestätigt');
+      return true;
+    } catch (e) {
+      console.warn('[TFN] prefs/sync PUT vor Pull fehlgeschlagen, Pull ausgelassen', e);
+      return false;
+    }
   }
 
   /** Sync aus: nur melden, lokal nichts vom Server übernehmen. */
   async function reportLocalPrefsOneWay(list) {
-    if (syncEnabled) return;
+    if (syncEnabled) return false;
     try {
       await putLocalPrefsToServer(list || prefs);
       console.log('[TFN] prefs/sync Einweg-PUT:', (list || prefs).length, 'lokale Prefs');
+      return true;
     } catch (e) {
       console.warn('[TFN] prefs/sync Einweg-PUT fehlgeschlagen', e);
+      return false;
     }
   }
 
@@ -1389,6 +1445,35 @@
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  /** Katalog updated_at ist UTC; Kachel zeigt das Kalenderdatum in Europe/Berlin. */
+  function formatCatalogUpdatedDate(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    let iso = s;
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)) {
+      iso = s.replace(' ', 'T') + 'Z';
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+      iso = s + 'T00:00:00Z';
+    }
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    try {
+      const parts = new Intl.DateTimeFormat('de-DE', {
+        timeZone: 'Europe/Berlin',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+      }).formatToParts(d);
+      const day = (parts.find((p) => p.type === 'day') || {}).value;
+      const month = (parts.find((p) => p.type === 'month') || {}).value;
+      const year = (parts.find((p) => p.type === 'year') || {}).value;
+      if (!day || !month || !year) return '';
+      return day + '.' + month + '.' + year;
+    } catch (_) {
+      return '';
+    }
   }
 
   /**
@@ -1740,9 +1825,17 @@
       syncEnabled = !!e.target.checked;
       GM_setValue(GM_SYNC_KEY, syncEnabled);
       if (syncEnabled) {
-        pullServerPrefs({ force: true }).then(() => {
-          ensurePrefsForCatalog();
-          renderGrid();
+        // Erst den lokalen Stand melden, sonst holt der Pull den alten Serverstand
+        // und eine gerade gewählte Kachel springt zurück.
+        pushLocalEnablesBeforePull().then((pushed) => {
+          if (!pushed) {
+            renderGrid();
+            return;
+          }
+          return pullServerPrefs({ force: true }).then(() => {
+            ensurePrefsForCatalog();
+            renderGrid();
+          });
         });
       }
     });
@@ -1951,9 +2044,11 @@
         tile.className = 'script-button ' + (on ? 'active' : 'inactive');
         // Kurzinfo nur per Hover (title) – nicht auf der Kachel (überdeckt 📖)
         tile.title = (s.description || s.title || '').replace(/<[^>]*>?/gm, '');
+        const updatedLabel = formatCatalogUpdatedDate(s.updated_at);
         tile.innerHTML =
           `<strong class="bm-script-title">${escapeHtml(s.title)}</strong>` +
           `<div class="version">v${escapeHtml(s.version)}` +
+          (updatedLabel ? ' · ' + escapeHtml(updatedLabel) : '') +
           (on && !saved ? ' · gewählt' : (saved ? ' · aktiv' : '')) +
           `</div>` +
           `<div class="bm-tile-footer" title="Min. Stufe">L${escapeHtml(String(s.permission_level))}</div>`;
@@ -2115,11 +2210,13 @@
     } catch (e) {
       try { console.warn('[TFN] IDB vor Apply-Reload nicht bestätigt', e && e.message ? e.message : e); } catch (_) {}
     }
+    markPrefsPushPending(true);
     try {
       if (syncEnabled) {
         await withTimeout(pushServerPrefs(), APPLY_PUSH_WAIT_MS, 'apply-push');
       } else {
-        await withTimeout(reportLocalPrefsOneWay(prefs), APPLY_PUSH_WAIT_MS, 'apply-oneway');
+        const reported = await withTimeout(reportLocalPrefsOneWay(prefs), APPLY_PUSH_WAIT_MS, 'apply-oneway');
+        if (reported) markPrefsPushPending(false);
       }
     } catch (e) {
       try { console.warn('[TFN] Prefs-Meldung vor Apply-Reload', e && e.message ? e.message : e); } catch (_) {}
@@ -2296,10 +2393,15 @@
       return;
     }
 
-    ensurePrefsForCatalog();
-    // Sync aus: lokale IDB bleibt. Kein Server-Pull, auch nicht mit force.
+    // Pending-Push vor dem Katalog-Default, sonst gingen fehlende Scripts als aus hoch.
     if (syncEnabled) {
-      await pullServerPrefs({ force: true });
+      const pushed = await pushLocalEnablesBeforePull();
+      ensurePrefsForCatalog();
+      if (pushed) {
+        await pullServerPrefs({ force: true });
+        ensurePrefsForCatalog();
+      }
+    } else {
       ensurePrefsForCatalog();
     }
 
@@ -2513,9 +2615,19 @@
       return;
     }
 
-    ensurePrefsForCatalog();
-    // Sync aus: kein Pull. force hebt das in pullServerPrefs nicht mehr auf.
-    const pull = await pullServerPrefs({ force: wasKilled || syncEnabled });
+    // Pending-Push vor dem Katalog-Default, sonst gingen fehlende Scripts als aus hoch.
+    let pull = { pulled: 0, enabledFromServer: 0 };
+    if (!syncEnabled) {
+      ensurePrefsForCatalog();
+      // Sync aus: kein Pull. force hebt das in pullServerPrefs nicht mehr auf.
+      pull = await pullServerPrefs({ force: false });
+    } else if (await pushLocalEnablesBeforePull()) {
+      ensurePrefsForCatalog();
+      pull = await pullServerPrefs({ force: wasKilled || syncEnabled });
+    } else {
+      ensurePrefsForCatalog();
+      pull = { pulled: 0, enabledFromServer: 0, error: 'lokaler Enable-Stand noch nicht auf dem Server' };
+    }
     ensurePrefsForCatalog();
 
     const enabledCount = prefs.filter((p) => p.enabled).length;
